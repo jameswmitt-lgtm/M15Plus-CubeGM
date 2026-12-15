@@ -15,8 +15,12 @@ jobs:
         run: |
           sudo add-apt-repository -y multiverse
           sudo apt-get update -qq
-          sudo apt-get install -y libretro-genesisplusgx
-          find /usr/lib -name genesis_plus_gx_libretro.so -print -quit > /tmp/core_path
+          mkdir -p /tmp/jw-core
+          cd /tmp/jw-core
+          apt-get download libretro-genesisplusgx
+          dpkg-deb -x libretro-genesisplusgx*.deb extracted
+          find /tmp/jw-core/extracted -name genesis_plus_gx_libretro.so -print -quit > /tmp/core_path
+          ldd "$(cat /tmp/core_path)"
           test -s /tmp/core_path
       - name: Headless execution test (original synthetic ROM)
         env:
