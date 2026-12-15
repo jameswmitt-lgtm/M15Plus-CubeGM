@@ -1,0 +1,112 @@
+name: Bomberman JW emulator lab
+on:
+  push:
+    branches: [bomberman-jw-lab]
+    paths: ['.github/workflows/bomberman-jw-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install reference Mega Drive core
+        run: |
+          sudo add-apt-repository -y multiverse
+          sudo apt-get update -qq
+          sudo apt-get install -y libretro-genesisplusgx
+          find /usr/lib -name genesis_plus_gx_libretro.so -print -quit > /tmp/core_path
+          test -s /tmp/core_path
+      - name: Headless execution test (original synthetic ROM)
+        env:
+          BOMBERMAN_ROM_URL: ${{ secrets.BOMBERMAN_ROM_URL }}
+        run: |
+          python3 - <<'PY'
+          import ctypes as C, pathlib, struct, tempfile, hashlib, os, urllib.request, zipfile, io
+          core=C.CDLL(pathlib.Path('/tmp/core_path').read_text().strip())
+          ENV=C.CFUNCTYPE(C.c_bool,C.c_uint,C.c_void_p)
+          VIDEO=C.CFUNCTYPE(None,C.c_void_p,C.c_uint,C.c_uint,C.c_size_t)
+          AUDIO=C.CFUNCTYPE(None,C.c_int16,C.c_int16)
+          BATCH=C.CFUNCTYPE(C.c_size_t,C.POINTER(C.c_int16),C.c_size_t)
+          POLL=C.CFUNCTYPE(None)
+          INPUT=C.CFUNCTYPE(C.c_int16,C.c_uint,C.c_uint,C.c_uint,C.c_uint)
+          class Game(C.Structure):
+              _fields_=[('path',C.c_char_p),('data',C.c_void_p),('size',C.c_size_t),('meta',C.c_char_p)]
+          work=tempfile.TemporaryDirectory()
+          directory=os.fsencode(work.name)
+          frames=[0]
+          @ENV
+          def env(cmd,p):
+              if cmd in (9,30,31): C.cast(p,C.POINTER(C.c_char_p))[0]=directory;return True
+              if cmd in (3,17): C.cast(p,C.POINTER(C.c_bool))[0]=(cmd==3);return True
+              if cmd==10: return C.cast(p,C.POINTER(C.c_int))[0] in (0,1,2)
+              return cmd in (11,16,18,34,35,37)
+          @VIDEO
+          def video(p,w,h,pitch):
+              if p and w and h: frames[0]+=1
+          @AUDIO
+          def audio(l,r): pass
+          @BATCH
+          def batch(p,n): return n
+          @POLL
+          def poll(): pass
+          @INPUT
+          def inp(port,device,index,key): return 0
+          for name,cb in [('environment',env),('video_refresh',video),('audio_sample',audio),('audio_sample_batch',batch),('input_poll',poll),('input_state',inp)]:
+              f=getattr(core,'retro_set_'+name);f.argtypes=[type(cb)];f.restype=None;f(cb)
+          core.retro_init.restype=None
+          core.retro_load_game.argtypes=[C.POINTER(Game)];core.retro_load_game.restype=C.c_bool
+          core.retro_get_memory_data.argtypes=[C.c_uint];core.retro_get_memory_data.restype=C.c_void_p
+          core.retro_get_memory_size.argtypes=[C.c_uint];core.retro_get_memory_size.restype=C.c_size_t
+          core.retro_set_controller_port_device.argtypes=[C.c_uint,C.c_uint]
+          core.retro_init()
+          def run(rom,n,marker=False):
+              p=pathlib.Path(work.name)/'input.md';p.write_bytes(rom)
+              buf=C.create_string_buffer(rom);g=Game(os.fsencode(p),C.cast(buf,C.c_void_p),len(rom),None)
+              assert core.retro_load_game(C.byref(g)), 'load failed'
+              core.retro_set_controller_port_device(0,1);core.retro_set_controller_port_device(1,1)
+              frames[0]=0
+              for _ in range(n): core.retro_run()
+              ptr=core.retro_get_memory_data(2);size=core.retro_get_memory_size(2)
+              assert ptr and size>=65536, 'RAM inaccessible'
+              ram=C.string_at(ptr,size)
+              assert frames[0]>0, 'no video frames'
+              if marker: assert ram[0x100:0x102] in (b'JW',b'WJ'), '68000 marker not observed'
+              print('frames:',frames[0],'RAM bytes:',size,'marker check:',marker)
+              core.retro_unload_game()
+              p.unlink()
+          r=bytearray(0x10000)
+          struct.pack_into('>II',r,0,0xfffffc,0x200)
+          r[0x100:0x110]=b'SEGA MEGA DRIVE '
+          r[0x120:0x150]=b'JW SYNTHETIC TEST'.ljust(48)
+          r[0x150:0x180]=b'JW SYNTHETIC TEST'.ljust(48)
+          r[0x180:0x18e]=b'GM 00000000-00'
+          r[0x190:0x1a0]=b'J'.ljust(16)
+          struct.pack_into('>IIII',r,0x1a0,0,len(r)-1,0xff0000,0xffffff)
+          r[0x1f0:0x200]=b'U'.ljust(16)
+          # MOVE.W #$4A57,$00FF0100; BRA.S to itself
+          r[0x200:0x20a]=bytes.fromhex('33fc4a5700ff010060fe')
+          struct.pack_into('>H',r,0x18e,sum(w[0] for w in struct.iter_unpack('>H',r[0x200:]))&65535)
+          run(bytes(r),120,True)
+          print('PASS: synthetic 68000 execution, frame generation, and system RAM')
+          url=os.environ.get('BOMBERMAN_ROM_URL','')
+          if url:
+              # Only an explicitly supplied private, expiring HTTPS URL. Never print it.
+              try:
+                  assert url.startswith('https://')
+                  with urllib.request.urlopen(url,timeout=30) as f: raw=f.read(4*1024*1024+1)
+                  assert len(raw)<=4*1024*1024
+                  if raw[:2]==b'PK':
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          n=[x for x in z.infolist() if x.filename.lower().endswith(('.gen','.md','.bin')) and x.file_size==1048576]
+                          assert len(n)==1;raw=z.read(n[0])
+                  assert hashlib.sha256(raw).hexdigest() in ('95cb73cf9c94bf8343b1814c4df0898aeb127a863ab42274f4f7cdee31fda1e1','c08e572facd2e7007981ab067950e8037ed9fdb1814dbdc941b9632e7813adee')
+              except Exception:
+                  raise SystemExit('Private ROM unavailable or incorrect SHA256 (URL not logged)')
+              run(raw,600)
+              print('PASS: supplied ROM boots and produces frames; battle mechanics NOT validated')
+          else:
+              print('SKIP: private ROM not supplied; no commercial game tested')
+          core.retro_deinit()
+          PY
