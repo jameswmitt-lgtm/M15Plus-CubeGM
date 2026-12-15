@@ -114,3 +114,17 @@ jobs:
               print('SKIP: private ROM not supplied; no commercial game tested')
           core.retro_deinit()
           PY
+
+      - name: Export reference core for offline testing
+        run: |
+          mkdir -p /tmp/jw-export
+          cp "$(cat /tmp/core_path)" /tmp/jw-export/
+          dpkg-deb --info /tmp/jw-core/libretro-genesisplusgx*.deb > /tmp/jw-export/package-info.txt
+          cp /tmp/jw-core/libretro-genesisplusgx*.deb /tmp/jw-export/
+          cd /tmp/jw-export
+          sha256sum *.so *.deb > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jw-genesisplusgx-reference-linux-x86_64
+          path: /tmp/jw-export/
+          retention-days: 7
